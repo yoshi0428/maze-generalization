@@ -1,40 +1,33 @@
-# The maze dataset
+# Maze Dataset
 
-This document describes the maze data and the code that makes it. It uses the ASD-STE100
-Simplified Technical English standard. Names from the code stay as they are in the code.
-
-The data code is in three locations:
+This document describes the maze data format and the code that generates it. The data pipeline lives in three places:
 
 | File | Contents |
 | --- | --- |
-| [src/generators/](../src/generators/) | The maze generators and the wall removal. |
-| [src/dataset.py](../src/dataset.py) | The PyTorch dataset, the targets and the data splits. |
-| [src/runner.py](../src/runner.py) | The training data, the evaluation sets and the data cache for one run. |
+| [src/generators/](../src/generators/) | Maze generation algorithms and wall removal. |
+| [src/dataset.py](../src/dataset.py) | PyTorch dataset, target generation, and data splits. |
+| [src/runner.py](../src/runner.py) | Training data, evaluation sets, and per-run caching. |
 
-The notebook `notebooks/dataset_generation_ex.ipynb` shows examples of the mazes.
+For visual examples of the generated mazes, see `notebooks/dataset_generation_ex.ipynb`.
 
-## 1. The maze format
+## 1. Maze format
 
-A maze has an odd size `N`, for example 15, 63 or 127. The code keeps a maze as a NumPy array
-of `uint8` values:
+A maze has an odd size `N` (such as 15, 63, or 127) and is stored as a `uint8` NumPy array:
 
-- The array has the shape `(N + 2, N + 2)`. A wall of 1 pixel goes around the maze.
-- The value 1 (`PASSAGE`) is an open pixel. The value 0 (`WALL`) is a wall.
+- The array has shape `(N + 2, N + 2)`, which includes a 1-pixel outer wall around the maze.
+- `1` (`PASSAGE`) marks an open pixel; `0` (`WALL`) marks a wall.
 
-A cell is a pixel with odd coordinates for the row and for the column. The maze has
-`(N + 1) / 2` × `(N + 1) / 2` cells. Between two adjacent cells, there is one pixel. If this
-pixel is open, there is a passage between the two cells.
+Cells sit at odd `(row, col)` coordinates, giving `(N + 1) / 2` × `(N + 1) / 2` cells in total. Adjacent cells are separated by a single pixel—if that pixel is open, there is a passage between them.
 
-Example: a maze of size 15 is a 17 × 17 image with 8 × 8 cells.
+For example, a size-15 maze is a 17 × 17 grid containing 8 × 8 cells.
 
-## 2. The generators
+## 2. Generators
 
-### 2.1 The available generators
+### 2.1 Available generators
 
-All generators make "perfect" mazes. A perfect maze has exactly one path between two cells.
-It has no loops.
+Every generator produces a *perfect* maze: there are no loops, and there is a unique path between any two cells.
 
-| Name in the code | Algorithm | Default use |
+| Code name | Algorithm | Default role |
 | --- | --- | --- |
 | `dfs` | Depth-first search (recursive backtracker) | Training |
 | `prim` | Prim's algorithm | Training |
@@ -44,13 +37,11 @@ It has no loops.
 | `hunt_and_kill` | Hunt-and-kill | Test |
 | `recursive_division` | Recursive division | Test |
 | `sidewinder` | Sidewinder | Test |
-| `aldous_broder` | Aldous-Broder | Not used |
+| `aldous_broder` | Aldous-Broder | Unused |
 
-Each algorithm makes mazes with a different structure. For example, some algorithms make long
-corridors, and other algorithms make many short dead ends. Thus, a test on different
-generators shows if the model learned a general method.
+Each algorithm produces distinct structural patterns—some carve long, winding corridors, while others create many short dead ends. Holding out separate generators for testing checks whether a model has learned a general solving algorithm rather than memorizing the bias of a particular generator.
 
-### 2.2 How to use a generator
+### 2.2 Using a generator
 
 ```python
 from generators import get_generator
@@ -58,81 +49,55 @@ from generators import get_generator
 maze = get_generator("dfs")(15, rng)   # rng is a numpy.random.Generator
 ```
 
-The function `get_generator` gives the generator for a name. If the name is not correct, it
-gives a `ValueError` with the list of the available names.
+`get_generator` looks up a generator by name and raises a `ValueError` listing the available names if it is not found. Generators only accept odd sizes `>= 1` and raise a `ValueError` otherwise.
 
-A generator accepts only an odd size of 1 or more. If the size is not correct, it gives a
-`ValueError`.
+### 2.3 Adding a generator
 
-### 2.3 How to add a generator
-
-1. Make a new module in `src/generators/`.
-2. In this module, make a subclass of `MazeGenerator`.
+1. Create a new module in `src/generators/`.
+2. Subclass `MazeGenerator`.
 3. Give the subclass a unique `name`.
-4. Write the method `_carve`. This method opens the passages in the grid. The helper `carve`
-   opens two cells and the pixel between them.
-5. Add the class to `GENERATORS` in `src/generators/__init__.py`.
+4. Implement `_carve` to open passages in the grid (the `carve` helper opens two cells along with the pixel between them).
+5. Register the class in `GENERATORS` in `src/generators/__init__.py`.
 
-### 2.4 The wall removal (`remove_walls`)
+### 2.4 Wall removal (`remove_walls`)
 
-The function `remove_walls` adds loops to a perfect maze. It opens a fraction of the walls
-between cells. It does not change the original maze. It gives a copy.
+`remove_walls` introduces loops into a perfect maze by opening a fraction of the walls between cells. It returns a new array without modifying the input.
 
-The function opens only the walls between two adjacent cells. It does not open these pixels:
+Only walls directly between two adjacent cells are candidates for removal—wall intersections and the outer border are never opened. This creates loops rather than large open rooms. Because wall removal only opens pixels, any existing path from start to exit remains connected.
 
-- The pixels at the intersections of walls.
-- The wall around the maze.
+## 3. Sample format
 
-Thus, the result is a maze with loops, and not a large open area.
-
-Wall removal only opens pixels. Thus, a path from the start to the exit always exists after
-wall removal.
-
-## 3. One sample
-
-Each sample is a pair of float tensors: `(input, target)`. `H` and `W` are both `N + 2`.
+Each sample is a `(input, target)` pair of float tensors, where `H = W = N + 2`:
 
 | Tensor | Shape | Contents |
 | --- | --- | --- |
-| `input` | `(3, H, W)` | Channel 0: the maze (1 = passage, 0 = wall). Channel 1: the start (1 at one pixel). Channel 2: the exit (1 at one pixel). |
-| `target` | `(1, H, W)` | 1 on each pixel of a shortest path from the start to the exit. The start and the exit are on the path. |
+| `input` | `(3, H, W)` | Channel 0: maze (`1` = passage, `0` = wall). Channel 1: start (one-hot). Channel 2: exit (one-hot). |
+| `target` | `(1, H, W)` | `1` on every pixel belonging to a shortest path from start to exit (inclusive). |
 
-A batch from a `DataLoader` adds the batch dimension `B` at the start of each shape.
+Batches from a `DataLoader` prepend the batch dimension `B`.
 
-### 3.1 The start and the exit
+### 3.1 Start and exit
 
-The function `random_endpoints` selects two different random cells. The start and the exit
-are always cells. They are never the pixels between cells.
+`random_endpoints` samples two distinct cells uniformly at random (never the intermediate pixels between cells). Endpoints are chosen before wall removal, so the same maze keeps the same start and exit with or without loops.
 
-The code selects the start and the exit before the wall removal. Thus, the same maze has the
-same start and exit with or without wall removal.
+### 3.2 Target (`shortest_path`)
 
-### 3.2 The target (`shortest_path`)
-
-The function `shortest_path` makes the target. It uses two breadth-first searches: one from
-the start and one from the exit. A pixel is on a shortest path if this equation is true:
+`shortest_path` builds the target mask using two breadth-first searches—one from the start and one from the exit. A pixel lies on a shortest path if and only if:
 
 ```
 distance(start, pixel) + distance(pixel, exit) = distance(start, exit)
 ```
 
-A perfect maze has only one shortest path. Thus, the target is this path.
+In a perfect maze, there is only one shortest path. In a maze with loops, multiple shortest paths can tie in length; the target marks all of them so that the label depends solely on the maze geometry and not on BFS traversal order.
 
-A maze with loops can have more than one shortest path of the same length. The target marks
-all of these paths. Thus, the target depends only on the maze. It does not depend on the
-order in which the search examines the pixels.
+### 3.3 Checking a prediction (`is_shortest_path`)
 
-### 3.3 How to examine a prediction (`is_shortest_path`)
+`is_shortest_path` validates a predicted path mask. A prediction passes if either:
 
-The function `is_shortest_path` examines a predicted path. The prediction is correct if one
-of these conditions is true:
+- It matches the full target mask, or
+- It traces a single shortest path (every pixel is a passage, it connects start to exit, and it contains no extraneous pixels).
 
-- It is equal to the full target.
-- It is exactly one shortest path. All its pixels are passages, it connects the start to the
-  exit, and it has no extra pixels.
-
-Use this function for a method that gives only one path, for example a BFS or A* baseline.
-The models in this repository use the full target.
+This is intended for solvers that output a single path, such as a BFS or A* baseline. The neural models in this repository are evaluated against the full target.
 
 ## 4. The dataset class (`MazeDataset`)
 
@@ -140,129 +105,100 @@ The models in this repository use the full target.
 
 | Parameter | Description |
 | --- | --- |
-| `generators` | The list of generator names. A name can occur only one time. |
-| `size` | The odd maze size `N`. It must be 3 or more. |
-| `num_samples` | The number of mazes. |
-| `seed` | The base seed. |
-| `wall_removal` | The fraction of walls to open. The value 0 gives perfect mazes. A pair `(min, max)` gives a random fraction from this range for each maze. Thus, one dataset can contain perfect mazes and mazes with loops. |
-| `exclude_generators` | The generators that must not be in `generators`. If a generator is in both lists, the class gives a `ValueError`. |
+| `generators` | List of unique generator names. |
+| `size` | Odd maze size `N` (`>= 3`). |
+| `num_samples` | Number of mazes in the dataset. |
+| `seed` | Base random seed. |
+| `wall_removal` | Fraction of walls to open. `0` produces perfect mazes; a `(min, max)` tuple draws a random fraction per maze so a single dataset can mix perfect and looped mazes. |
+| `exclude_generators` | Generator names forbidden from appearing in `generators` (any overlap raises a `ValueError`). |
 
-### 4.2 How the dataset makes a maze
+### 4.2 On-the-fly generation
 
-The dataset does not keep the mazes in memory or on the disk. It makes each maze when you ask
-for it. Sample `i` uses these items:
+`MazeDataset` does not store mazes in memory or on disk—it generates each sample on demand. Sample `i` is built with:
 
-- The generator `generators[i % len(generators)]`. Thus, each generator makes the same number
-  of mazes, with a maximum difference of one maze.
-- A random generator with the seed `(seed, i)`. Thus, sample `i` is always the same maze.
+- Generator `generators[i % len(generators)]`, balancing generators evenly (within at most one sample).
+- An RNG seeded with `(seed, i)`, making sample `i` deterministic.
 
-This method has two advantages:
-
-- You can make the same dataset again from its parameters.
-- `DataLoader` workers do not share data.
+This keeps datasets reproducible from their parameters alone and avoids shared state across `DataLoader` workers.
 
 ### 4.3 Methods and properties
 
 | Name | Description |
 | --- | --- |
-| `len(ds)` | The number of mazes. |
-| `ds[i]` | The sample `i` as `(input, target)`. |
-| `ds.generate(i)` | The maze array, the start and the exit for sample `i`, as NumPy data. Use it to show or examine a maze. |
-| `ds.generator_index(i)` | The index of the generator for sample `i`. |
-| `ds.labels` | The generator index of each sample, in the same order as `ds.generator_names`. |
+| `len(ds)` | Number of mazes. |
+| `ds[i]` | Sample `i` as `(input, target)`. |
+| `ds.generate(i)` | Raw `(maze, start, exit)` NumPy data for sample `i`, useful for inspection and plotting. |
+| `ds.generator_index(i)` | Index of the generator used for sample `i`. |
+| `ds.labels` | Generator index for every sample, aligned with `ds.generator_names`. |
 
-## 5. The helper functions in `dataset.py`
+## 5. Helper functions in `dataset.py`
 
 ### 5.1 `make_train_dataset`
 
-This function makes a `MazeDataset` for training. The default generators are `dfs`, `prim`
-and `kruskal`. You can give one name, for example `"dfs"`, to use only one generator.
+Builds a training `MazeDataset`. Defaults to `dfs`, `prim`, and `kruskal`, though you can also pass a single generator name (e.g. `"dfs"`).
 
 ### 5.2 `make_test_datasets`
 
-This function makes one test dataset for each size. It gives a dictionary with the size as
-the key.
+Builds one test dataset per maze size and returns a `{size: dataset}` dictionary:
 
-- It uses `train_generators` as `exclude_generators`. Thus, a test generator cannot also be a
-  training generator.
-- Each size has a different seed: `seed × 1,000,003 + size`. Thus, the mazes of different
-  sizes are not related.
-- Each size has its own dataset, because a batch can contain only one image size.
+- Passes `train_generators` as `exclude_generators` so test and training generators cannot overlap.
+- Seeds each size independently using `seed * 1_000_003 + size` so mazes across sizes are uncorrelated.
+- Uses a separate dataset per size because every tensor in a batch must have the same spatial dimensions.
 
 ### 5.3 `stratified_split`
 
-This function divides a dataset into a training subset and a validation subset. It divides
-the mazes of each generator separately. Thus, the two subsets have the same mix of generators
-as the full dataset.
+Splits a dataset into training and validation subsets independently for each generator, preserving the generator mix in both splits. `val_fraction` must satisfy `0 < val_fraction < 1`.
 
-The value `val_fraction` must be more than 0 and less than 1.
-
-## 6. The data for one run (`runner.py`)
+## 6. Per-run data management (`runner.py`)
 
 ### 6.1 `materialize`
 
-The function `materialize` makes all the samples of a dataset one time. It keeps them in
-memory as a `TensorDataset`.
+`materialize` generates all samples of a dataset once and stores them in memory as a `TensorDataset`:
 
-- It keeps the values as `uint8`, not as float. This decreases the memory by a factor of 4.
-  The training code changes the values to float for each batch.
-- It uses a maximum of 8 `DataLoader` workers to make the mazes in parallel.
-- It starts the workers before it shows the progress bar. If the progress bar is first, the
-  workers do not start correctly in Jupyter.
+- Tensors are stored as `uint8` instead of float, cutting memory usage by 4× (the training loop casts each batch to float).
+- Up to 8 `DataLoader` workers generate mazes in parallel.
+- Workers are initialized before the progress bar is shown, avoiding a Jupyter issue where starting the progress bar first can hang worker spawning.
 
-Without `materialize`, the code makes each maze again in each epoch. The breadth-first search
-for the target is slow, so this takes much time.
+Without `materialize`, every epoch would regenerate every maze and rerun BFS from scratch, which is a major bottleneck.
 
-### 6.2 The training data (`training_data`)
+### 6.2 Training data (`training_data`)
 
-The function `training_data` gives the training set and the validation set for a `Config`. It
-does these steps:
+`training_data` prepares the training and validation sets for a `Config`:
 
-1. It makes the training dataset with `make_train_dataset`.
-2. It divides the dataset with `stratified_split`.
-3. It makes all the samples with `materialize`.
+1. Builds the dataset with `make_train_dataset`.
+2. Splits it with `stratified_split`.
+3. Materializes both splits with `materialize`.
 
-The function keeps the result of the most recent call in memory (`lru_cache`). If the next
-run uses the same data settings, the function does not make the mazes again. Optuna trials
-use this function, because all trials use the same data.
+The result of the most recent call is cached via `lru_cache`, so consecutive runs with the same data settings—such as Optuna trials—skip regeneration. The cache key depends on `train_generators`, `train_size`, `n_train`, `train_wr`, `val_fraction`, and `seed`.
 
-The relevant `Config` settings are `train_generators`, `train_size`, `n_train`, `train_wr`,
-`val_fraction` and `seed`.
+### 6.3 Evaluation data
 
-### 6.3 The evaluation data
-
-There are two types of evaluation data:
+Evaluation uses two types of datasets:
 
 | Type | Function | Generators | Seed |
 | --- | --- | --- | --- |
-| Extrapolation | `_extrap_dataset` | The training generators | `10,000 + seed` |
-| Test | `_test_dataset` | The test generators | `seed + 1`, then the formula in 5.2 |
+| Extrapolation | `_extrap_dataset` | Training generators | `10,000 + seed` |
+| Test | `_test_dataset` | Test generators | `seed + 1`, then the formula in 5.2 |
 
-The extrapolation sets contain larger mazes from the training generators. They do not use the
-test generators. Thus, you can use them to tune the settings, and the test results stay
-independent.
+Extrapolation sets contain larger mazes from the training generators. Keeping them separate from the held-out test generators lets you tune hyperparameters on size generalization without leaking test performance.
 
-### 6.4 The list of evaluation sets (`eval_sets`)
+### 6.4 Evaluation set registry (`eval_sets`)
 
-The function `eval_sets` gives a dictionary of all the evaluation sets of a `Config`. Each item
-has this form:
+`eval_sets` returns a dictionary describing all evaluation sets for a `Config`, where each entry has the form:
 
 ```
-result key: (function that makes the dataset, number of mazes, batch size)
+result key: (dataset_factory, num_mazes, batch_size)
 ```
 
-The keys have these forms:
+Keys follow two conventions:
 
 | Key | Contents | `Config` setting |
 | --- | --- | --- |
-| `extrap/<size>` | Extrapolation mazes of this size. | `extrap_sizes` |
-| `<wall_removal>/<size>` | Test mazes of this size with this wall removal fraction. | `test_sizes`, `test_wr` |
+| `extrap/<size>` | Extrapolation mazes of the given size. | `extrap_sizes` |
+| `<wall_removal>/<size>` | Test mazes of the given size and wall-removal fraction. | `test_sizes`, `test_wr` |
 
-The settings `extrap_sizes` and `test_sizes` are dictionaries of this form:
-`{size: (number of mazes, batch size)}`.
+Both `extrap_sizes` and `test_sizes` map `{size: (num_mazes, batch_size)}`.
 
-The code makes test sets with loops only up to the size `loop_test_max_size` (default 127).
-These tests are slow, and the models solve almost none of these mazes.
+Loop test sets are only created up to `loop_test_max_size` (default 127), since larger loop evaluations are slow and current models solve almost none of them.
 
-The function does not make the datasets. It gives only the functions that make them. Thus, if
-a set already has results, the code does not make its mazes.
+Because `eval_sets` returns factory functions rather than prebuilt datasets, any set that already has saved results is skipped without generating its mazes.

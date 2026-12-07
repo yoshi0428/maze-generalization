@@ -1,314 +1,195 @@
-# Training and evaluation
+# Training and Evaluation
 
-This document gives the causes of the DTNet extrapolation. It also describes the loss function
-in [src/models/dt_net.py](../src/models/dt_net.py) and the training and evaluation code in
-[src/runner.py](../src/runner.py). It uses the ASD-STE100 Simplified Technical English
-standard. Names from the code stay as they are in the code.
+This document explains why DTNet can generalize to much larger mazes, then walks through the loss function in [src/models/dt_net.py](../src/models/dt_net.py) and the training and evaluation pipeline in [src/runner.py](../src/runner.py).
 
 ## Part 0: Why DTNet can solve larger mazes
 
-DTNet trains on mazes of size 15. But it can solve test mazes up to size 511 (see finding 1 in
-[SUMMARY.md](SUMMARY.md)). The feedforward model trains on the same data. It solves only 28.8%
-of the mazes of size 31, and it solves no larger mazes. This part gives the causes of this
-difference.
+Trained only on size-15 mazes, DTNet solves perfect test mazes up to size 511 (see finding 1 in [SUMMARY.md](SUMMARY.md)). Trained on the exact same data, the feedforward baseline solves only 28.8% of size-31 mazes and 0% of anything larger. Here is why.
 
-### 0.1 The quantity of computation can increase at test time
+### 0.1 Test-time compute can scale with maze size
 
-A larger maze needs more computation, because the path is longer.
+Larger mazes have longer paths and require more computation to solve.
 
-A 3 × 3 convolution moves data by a maximum of 1 pixel. One DTNet iteration has 5
-convolutions: `recall_conv` and two blocks of two convolutions. Thus, one iteration moves data
-by a maximum of 5 pixels along a passage. For example, the data about a dead end must go along
-the full passage before the network can remove that passage.
+A 3 × 3 convolution propagates information by at most 1 pixel. One DTNet iteration applies 5 convolutions (`recall_conv` plus two residual blocks of two convolutions each), so information can travel at most 5 pixels along a passage per iteration. To prune a long dead end, for instance, information from its tip has to propagate all the way back to the main corridor.
 
-- DTNet uses the same weights in each iteration. Thus, at test time you can do more iterations
-  than in the training. Each iteration moves the data more. For example,
-  `dtnet_s15_noloops_zeroinit` needs approximately 100 iterations at size 63 and 1000
-  iterations at sizes 255 and 511.
-- The feedforward model has 64 convolutions with different weights. It cannot do more. Thus,
-  data cannot move more than 64 pixels, and a long path in a large maze is not possible for
-  this model.
+- **DTNet** reuses the same weights at every step, so you can run far more iterations at test time than during training. `dtnet_s15_noloops_zeroinit` needs roughly 100 iterations at size 63 and 1000 iterations at sizes 255 and 511.
+- **The feedforward model** has 64 convolutions with distinct weights and cannot be unrolled further. Its receptive field is capped at 64 pixels, making long paths in large mazes unreachable.
 
-The feedforward model also fails at size 31, where 64 pixels is sufficient for most paths. Thus,
-the number of convolutions is not the only cause. Section 0.2 gives the other cause.
+However, the feedforward baseline already struggles at size 31—where a 64-pixel receptive field is plenty for most paths—so depth alone is not the whole story.
 
-### 0.2 DTNet learns one step that it can repeat
+### 0.2 DTNet learns a single repeatable update rule
 
-DTNet has only one set of weights for each iteration. Thus, it must learn one step that
-improves the state. A good step of this type is a local rule. The rule examines only a small
-area near each pixel.
+Because every iteration shares the same weights, DTNet is forced to learn one update step that incrementally improves the state. A natural solution is a local rule that only inspects a small neighborhood around each pixel.
 
-An example of a local rule is dead-end filling:
+Dead-end filling is a classic example:
 
-1. Find each passage pixel with walls on three sides. Do not use the start or the exit.
-2. Change this pixel to a wall.
-3. Do these steps again until no change occurs.
+1. Find every passage pixel surrounded by walls on three sides (excluding the start and exit).
+2. Turn those pixels into walls.
+3. Repeat until nothing changes.
 
-In a perfect maze, only the path from the start to the exit remains. This rule does not
-depend on the maze size. A larger maze needs only more repeats. The error analysis in
-[SUMMARY.md](SUMMARY.md) shows that DTNet learns a rule of this type when it trains without
-loops.
+In a perfect maze, this leaves behind only the unique path from start to exit. The rule itself is independent of maze size—larger mazes just need more repetitions. The error analysis in [SUMMARY.md](SUMMARY.md) confirms that DTNet learns a dead-end-filling strategy when trained without loops.
 
-The feedforward model has different weights in each block. Thus, each block can learn a
-different operation. These operations can solve the mazes of size 15, but they do not have to
-be a general rule. Thus, the model does not solve larger mazes.
+By contrast, each block in the feedforward network has its own weights. Rather than discovering an iterable rule, the blocks can specialize into a fixed sequence of operations tailored to size-15 mazes, which fails to transfer to larger grids.
 
-### 0.3 Other design features that help
+### 0.3 Supporting architectural choices
 
-These features make the repeated step stable for many iterations:
+Several design details keep DTNet's repeated step stable over hundreds or thousands of iterations:
 
-- **Fully convolutional layers.** All layers are convolutions. Thus, the same weights work on
-  an image of any size.
-- **Recall.** Each iteration adds the input maze to the state (`torch.cat([h, x])`). Thus, the
-  network does not forget the maze after many iterations. The state does not have to keep a
-  copy of the maze.
-- **No batch normalization.** Batch normalization uses statistics from the training. After
-  more iterations than in the training, these statistics are not correct.
-- **The progressive loss.** It prevents the network from counting the iterations. Thus, each
-  iteration is a small improvement that you can repeat. See section 1.3.
-- **Zero-init.** It can make the training more stable. See section 1.7.
+- **Fully convolutional.** Every layer is a convolution, so the same weights apply directly to any grid size.
+- **Recall.** Each iteration concatenates the raw input maze to the hidden state (`torch.cat([h, x])`). The network never forgets the maze layout, and the hidden state does not have to waste capacity preserving a copy of it.
+- **No batch normalization.** Batch norm relies on training-time activation statistics that drift when unrolled far past the training iteration count.
+- **Progressive loss.** Discourages the network from counting iterations, pushing it toward a repeatable incremental update (see section 1.3).
+- **Zero-init.** Stabilizes early recurrent training (see section 1.7).
 
-### 0.4 Limits
+### 0.4 Limitations
 
-A local rule like dead-end filling is not sufficient for mazes with loops. A loop has no dead
-end, so the rule keeps all the loops. To find the shortest path, the model must compare the
-lengths of different routes.
+A purely local rule like dead-end filling cannot solve mazes with loops: loops have no dead ends, so they remain untouched. Finding the shortest path requires comparing the lengths of competing routes.
 
-A breadth-first search can also be a local rule: a wave goes out from the start and from the
-exit, one pixel in each step. But to compare the routes, each pixel must keep a distance. In a
-larger maze, the distances are larger than in the training mazes. A state with a fixed number
-of channels must keep these larger values, and the training does not show them. This can be
-one cause of the results: DTNet does not solve large mazes with loops (see findings 4 and 5 in
-[SUMMARY.md](SUMMARY.md)).
+Breadth-first search is also local—a wavefront expands outward from the start and exit one pixel per step—but comparing route lengths requires each pixel to track a distance. On larger mazes, those distances exceed anything seen during training, and a fixed-width hidden state has to represent out-of-distribution values. This likely explains why DTNet fails to extrapolate on looped mazes (see findings 4 and 5 in [SUMMARY.md](SUMMARY.md)).
 
 ## Part 1: The DTNet loss function (`dt_net.train_step`)
 
-### 1.1 The loss for each pixel (`masked_ce`)
+### 1.1 Per-pixel loss (`masked_ce`)
 
-The network gives each pixel one of two classes: "path" or "not path". The function
-`masked_ce` calculates the cross-entropy loss for each pixel. It uses only the pixels on
-passages. It does not use the pixels on walls.
+The network predicts two classes per pixel: *path* or *not path*. `masked_ce` computes per-pixel cross-entropy over passage pixels only, ignoring walls.
 
-A wall pixel is always "not path", so it gives no useful data. Approximately half of the
-pixels are walls. If the loss includes the walls, the loss value is too low. Thus, the network
-gets a reward for an easy task.
+Wall pixels are trivially *not path* and make up roughly half the grid. Including them would dilute the loss and reward the network for an easy, uninformative task.
 
-### 1.2 The main loss (`loss_max`)
+### 1.2 Main loss (`loss_max`)
 
-The network does 30 iterations. Then, the function calculates the loss on the result. The
-gradient goes back through all 30 iterations.
+The model runs for 30 iterations and computes `masked_ce` on the final output, backpropagating through all 30 steps.
 
-This loss alone has a problem. All iterations use the same weights. But the state `h` can
-record the number of iterations that the network did. Thus, the network can find a plan that
-is correct only after exactly 30 iterations.
+Used alone, `loss_max` has a failure mode: even with shared weights, the hidden state `h` can encode an iteration counter, allowing the network to learn a procedure that only converges at iteration 30. When run longer on a larger maze, the hidden state drifts out of distribution and predictions degrade—a phenomenon Bansal et al. call *overthinking*.
 
-A large maze needs more than 30 iterations. After iteration 30, the state goes into an area
-that the network did not see during training. Then, the result becomes incorrect. Bansal et
-al. use the term "overthinking" for this problem.
+### 1.3 Progressive loss (`loss_prog`)
 
-### 1.3 The progressive loss (`loss_prog`)
+To prevent overthinking, `loss_prog` evaluates a random slice of the recurrence:
 
-The function does these steps:
+1. Sample `n` uniformly from `0` to `29`.
+2. Run `n` iterations with gradients disabled to obtain state `h`.
+3. Sample `k` uniformly from `1` to `30 - n`.
+4. Resume from `h` and run `k` more iterations with gradients enabled.
+5. Compute the loss on the output.
 
-1. It selects a random number `n` from 0 to 29.
-2. It does `n` iterations without a gradient. The result is the state `h`.
-3. It selects a random number `k` from 1 to 30 − `n`.
-4. It starts at `h` and does `k` more iterations, with a gradient.
-5. It calculates the loss on the result.
+Detaching gradients at `h` prevents the network from tailoring the first `n` steps to set up the remaining `k`. Because both `n` and `k` are random (with `n + k <= 30`), counting iterations does not help; the best strategy is to make every step move the state closer to the solution, which naturally extends past 30 iterations.
 
-The gradient stops at `h`. Thus, the network cannot change the first `n` iterations to make
-the subsequent iterations easier. The network must start from the state that it gets.
-
-The numbers `n` and `k` are random. Thus, the network does not know the number of iterations
-before `h` or after `h`. A count of the iterations does not help the network. The best method
-for the network is to make each iteration improve the current state by a small quantity. You
-can repeat an iteration of this type more than 30 times. A large maze needs this.
-
-The sum of `n` and `k` is not more than 30.
-
-### 1.4 The total loss
+### 1.4 Combined loss
 
 ```python
 loss = (1 - alpha) * loss_max + alpha * loss_prog
 ```
 
-The value `alpha` sets the weight of each loss. The default value is 0.01. With this value,
-most of the signal comes from `loss_max`. The progressive loss has only a small effect.
+`alpha` balances the two terms (default `0.01`), so most of the gradient signal still comes from `loss_max`. Raising `alpha` tends to improve stability past 30 iterations at the expense of 30-iteration accuracy; setting `alpha = 0` disables the progressive loss and leaves the model vulnerable to overthinking.
 
-If you increase `alpha`, the result after more than 30 iterations becomes more stable. But the
-accuracy after 30 iterations can decrease. If `alpha` is 0, the function uses only
-`loss_max`. Then, overthinking can occur.
+### 1.5 Gradient clipping
 
-### 1.5 The gradient clip
+Backpropagating through ~150 weight-tied convolutions without normalization can cause gradients to explode. `clip_grad_norm_` caps the global gradient norm at `2.0` so a single bad batch cannot destabilize the weights.
 
-The gradient goes back through approximately 150 convolutions. These convolutions use the
-same weights, and the network has no batch normalization. Thus, the gradient can become very
-large.
+### 1.6 Checking for overthinking
 
-The function `clip_grad_norm_` sets a limit of 2.0 on the total size of the gradient. This
-limit stops one bad batch from damaging the network.
+`solved_by_iters` evaluates accuracy across a range of iteration counts:
 
-### 1.6 How to examine the result
-
-Use the function `solved_by_iters`. It shows the number of solved mazes after different
-numbers of iterations.
-
-- If the progressive loss works, the number of solved mazes stays the same or increases after
-  iteration 30.
-- If the progressive loss does not work, the number of solved mazes is highest at
-  iteration 30. After iteration 30, it decreases.
+- If the progressive loss is working, accuracy plateaus or keeps rising past iteration 30.
+- If the model is overthinking, accuracy peaks at iteration 30 and drops afterward.
 
 ### 1.7 Zero-init (`zero_init`)
 
-Zero-init is an option for the DTNet weights at the start of the training. It does not change
-the loss function. To use it, set `Config(zero_init=True)`. Only DTNet has this option.
+Zero-init is an optional initialization for DTNet (`Config(zero_init=True)`) that leaves the loss function unchanged.
 
-**How it works.** Each `BasicBlock` has two convolutions. With zero-init, the code sets all the
-weights of the second convolution (`conv2`) to 0 before the training starts. The block
-calculates this result:
+**How it works.** Each `BasicBlock` contains two convolutions and computes:
 
 ```
 out = relu(conv2(relu(conv1(x))) + x)
 ```
 
-If `conv2` is 0, the result is `relu(x)`. The input `x` is already the output of a ReLU, so the
-result is `x`. Thus, each block starts as the identity. At the start of the training, one
-iteration does only `recall_conv` and a ReLU. The blocks add a change to the state only when
-the training gives their weights a value other than 0.
+With zero-init, `conv2` is initialized to all zeros. Because `x` is already post-ReLU, `relu(0 + x) = x`, so every residual block starts out as the identity. At the start of training, an iteration is just `recall_conv` followed by ReLU; the residual blocks only begin modifying the state as their weights move away from zero. This follows the idea behind Fixup and SkipInit for training deep residual networks without batch normalization.
 
-The idea comes from Fixup and SkipInit. These methods train deep residual networks without
-batch normalization.
+**Why it helps.** Unrolling 30 iterations of 2 unnormalized weight-tied blocks means random initial weights can amplify the hidden state at every step, causing activations and gradients to explode early in training. Starting each block as the identity avoids this initial growth.
 
-**Why it can help DTNet.** DTNet does 30 iterations of 2 blocks in the training. Thus, the
-gradient goes through a very deep network that uses the same weights again and again, and
-the network has no batch normalization. With random initial weights, each iteration can make
-the state larger. After many iterations, the state and the gradient can become very large.
-Then, a loss spike occurs. With zero-init, the blocks start as the identity, so the state does
-not increase in each iteration at the start of the training.
+**Results.** See finding 5 in [SUMMARY.md](SUMMARY.md) for the full numbers:
 
-**The results.** Finding 5 in [SUMMARY.md](SUMMARY.md) gives the details.
+- Without loops, zero-init improved size-511 accuracy from 62.5% to 100% and cut the peak loss spike from 8e7 to 118 (single run each).
+- With loops, zero-init matched `dtnet_s15_loops` at 30 iterations but collapsed when iterated further, indicating it overfit to 30 steps.
 
-- Without loops in the training data, zero-init gave a better result. The model solved 100% of
-  the test mazes of size 511, against 62.5% without zero-init. The largest loss spike was 118,
-  against 8e7. Each value comes from only one run.
-- With loops in the training data, zero-init did not help. The result at 30 iterations was
-  the same as without zero-init. With more iterations, the result became very bad. The model
-  learned a method that works only for 30 iterations.
-
-Zero-init changes only the start of the training. It does not keep the network stable after
-the start. Thus, it does not replace a lower learning rate. With loops, the runs use a
-learning rate of 3e-4 (see the training stability section in [SUMMARY.md](SUMMARY.md)).
+Because zero-init only affects initialization, it does not guarantee stability later in training and does not replace lowering the learning rate to `3e-4` for loop runs (see the training stability section in [SUMMARY.md](SUMMARY.md)).
 
 ## Part 2: The runner (`runner.py`)
 
-The file `runner.py` trains one model and tests it. One `Config` object gives all the
-settings for one run.
+`runner.py` handles training and evaluating a model from a single `Config` object.
 
-### 2.1 The recorder (`_Recorder`)
+### 2.1 Logging (`_Recorder`)
 
-The class `_Recorder` keeps a record of the run.
+`_Recorder` tracks output for a run:
 
-- The method `say` shows a message. If the run has an output folder, `say` also adds the
-  message to the file `log.txt`.
-- The method `save` writes an object to a JSON file in the output folder.
+- `say` prints a message and, if an output directory is configured, appends it to `log.txt`.
+- `save` serializes an object to a JSON file in the output directory.
 
-If the run has no output folder, the recorder writes no files.
+When no output directory is set, nothing is written to disk.
 
-### 2.2 The learning rate (`_warmup_cosine`)
+### 2.2 Learning rate schedule (`_warmup_cosine`)
 
-The learning rate changes after each batch. The function `_warmup_cosine` gives a multiplier
-for the learning rate. The change has two parts:
+The learning rate updates after every batch using a multiplier from `_warmup_cosine`:
 
-1. Warmup: the multiplier increases in a straight line from almost 0 to 1. The default warmup
-   is 2 epochs.
-2. Decay: the multiplier decreases along a cosine curve. It is 0 at the end of the last epoch.
+1. **Warmup:** ramps linearly from near 0 to 1 over the warmup period (default 2 epochs).
+2. **Decay:** follows a cosine curve down to 0 by the end of the final epoch.
 
-A recurrent network has no normalization, so a large learning rate at the start can make the
-training unstable. The warmup prevents this problem.
+Because the recurrent network has no normalization, warming up prevents a large initial learning rate from destabilizing early training.
 
-### 2.3 The training loop (`train`)
+### 2.3 Training loop (`train`)
 
-The function `train` does these steps:
+`train` executes the following loop:
 
-1. It gets the training set and the validation set from `training_data`. The function keeps
-   the most recent data in memory. Thus, a subsequent run with the same data settings does not
-   make the mazes again.
-2. It makes an Adam optimizer and the learning rate schedule.
+1. Fetches the training and validation splits from `training_data` (reusing the cached tensors if the data settings have not changed).
+2. Initializes the Adam optimizer and learning rate schedule.
 3. For each epoch:
-   1. It does one `train_step` for each batch. Then, it changes the learning rate.
-   2. It calculates the validation loss and the fraction of solved validation mazes. It uses
-      `max_iters` iterations.
-   3. It adds the results to `history` and writes `history.json`.
-   4. If this epoch is the best epoch, it keeps a copy of the weights. It also writes the
-      weights to the checkpoint file.
-   5. It calls `on_epoch`, if it is available. Optuna uses this call to stop a bad trial
-      early.
-4. At the end, it loads the weights of the best epoch into the model.
+   1. Runs `train_step` and steps the scheduler on each batch.
+   2. Evaluates validation loss and solve rate at `max_iters`.
+   3. Appends metrics to `history` and writes `history.json`.
+   4. If this is the best epoch so far, snapshots the weights and saves the checkpoint.
+   5. Calls `on_epoch` if provided (used by Optuna to prune weak trials early).
+4. Restores the best epoch's weights before returning.
 
-The best epoch has the highest fraction of solved mazes. If two epochs have the same
-fraction, the epoch with the lower validation loss is better. The code compares the pairs
-`(val_solved, -val_loss)` to do this.
+Epochs are ranked by `(val_solved, -val_loss)`—highest solve rate first, breaking ties by lower validation loss. If any batch produces a non-finite loss, the epoch's training loss is recorded as `NaN` to flag instability.
 
-If one batch loss is not a finite number, the training loss of that epoch is NaN. This shows
-that the training became unstable.
+On CUDA devices, training uses bfloat16 autocast (`amp`) by default to reduce step time and memory usage.
 
-On a CUDA device, the code uses bfloat16 autocast. This decreases the time and the memory for
-each step. The setting `amp` turns this function on or off.
+### 2.4 Full run (`run`)
 
-### 2.4 One full run (`run`)
+`run` orchestrates a complete experiment:
 
-The function `run` does these steps:
+1. Selects CUDA if available, otherwise CPU.
+2. Seeds PyTorch, NumPy, and Python so identical configs produce identical data and initial weights.
+3. Saves `config.json`.
+4. Instantiates the model, optionally loading weights from `init_from` (for curriculum training).
+5. Trains via `train` and writes `curves.png` (or skips training and loads the existing checkpoint if `skip_train` is set).
+6. Evaluates on every set in `eval_sets` (see 2.5), updating `results.json` after each set.
+7. Writes `test.png`.
 
-1. It selects the GPU if it is available. If not, it uses the CPU.
-2. It sets the random seeds for PyTorch, NumPy and Python. Thus, a run with the same `Config`
-   gives the same data and the same initial weights.
-3. It writes `config.json`.
-4. It makes the model. If `init_from` has a checkpoint, the model starts from those weights.
-   A curriculum uses this function.
-5. It trains the model with `train` and writes `curves.png`. If `skip_train` is true, it does
-   not train. Instead, it loads the weights from the checkpoint.
-6. It tests the model on each evaluation set (see 2.5). It writes the results to
-   `results.json` after each set.
-7. It writes `test.png`.
+Returns a dictionary with keys `history`, `best`, and `results`.
 
-The function returns a dictionary with three items: `history`, `best` and `results`.
+### 2.5 Evaluation sets
 
-### 2.5 The evaluation sets
+`eval_sets` defines two groups of evaluation datasets:
 
-The function `eval_sets` gives the list of evaluation sets. There are two types:
+- `extrap/<size>`: Large mazes from the training generators, safe to use for hyperparameter tuning without touching the test generators.
+- `<wall_removal>/<size>`: Mazes from the held-out test generators. Positive `wall_removal` adds loops; loop evaluations stop at `loop_test_max_size` to keep runtime reasonable.
 
-- `extrap/<size>`: large mazes from the training generators. These sets do not use the test
-  generators. Thus, you can use them to tune the settings.
-- `<wall_removal>/<size>`: mazes from the test generators. The training never uses these
-  generators. A `wall_removal` value of more than 0 adds loops to the maze. The code tests
-  mazes with loops only up to the size `loop_test_max_size`, because these tests are slow.
+Each set is evaluated with `solved_by_iters` over `test_iters`, mapping iteration counts to solve rates—for example, `results["0.0/63"][1000]` is the fraction of perfect size-63 test mazes solved after 1000 iterations. Sets already present in `results` are skipped.
 
-For each set, the code calls `solved_by_iters` with each value in `test_iters`. The result
-for one set is the fraction of solved mazes for each number of iterations. For example,
-`results["0.0/63"][1000]` is the fraction of size-63 test mazes that the model solves after
-1000 iterations.
+### 2.6 Resuming runs (`run_or_load`)
 
-If `results` already contains a set, the code does not test that set again.
+`run_or_load` checks `results/<name>/` for prior work:
 
-### 2.6 Old results (`run_or_load`)
-
-The function `run_or_load` looks for the results of an earlier run in `results/<name>/`.
-There are three possible conditions:
-
-| Condition | Action |
+| State | Action |
 | --- | --- |
-| `history.json` exists, and `results.json` has all the evaluation sets. | The function loads the results. It does not train or test. |
-| `history.json` and the checkpoint exist, but some evaluation sets are missing. | The function loads the checkpoint. It tests only the missing sets. |
-| Other conditions. | The function trains and tests the model from the start. |
+| `history.json` exists and `results.json` has all evaluation sets | Loads and returns saved results without training or testing. |
+| `history.json` and checkpoint exist, but some evaluation sets are missing | Loads the checkpoint and evaluates only the missing sets. |
+| Anything else | Trains and evaluates from scratch. |
 
-Thus, if you stop the experiments notebook, you can start it again. The notebook continues
-from the last finished step.
+This lets you stop and restart `notebooks/experiments.ipynb` without losing completed work.
 
 ### 2.7 Helper functions
 
-- `normalize_results` changes the iteration keys back to integers. JSON stores all keys as
-  strings.
-- `_read_json` reads a JSON file. If the file does not exist, it gives an empty dictionary.
-- `load_config` reads `config.json` from a run folder and makes a `Config` again. It uses the
-  folder name as the run name, because you can rename a run folder. The checkpoint name
-  follows the folder name.
+- `normalize_results`: Converts JSON string keys back to integer iteration counts.
+- `_read_json`: Reads a JSON file, returning `{}` if it does not exist.
+- `load_config`: Reconstructs a `Config` from `config.json` in a run directory, taking the run and checkpoint names from the directory name so renamed folders still resolve cleanly.
